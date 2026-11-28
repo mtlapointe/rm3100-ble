@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>RM3100 Magnetometer</title>
+  <meta name="description" content="Live plotting and logging for an RM3100 magnetometer on ESP32 over Bluetooth LE.">
+  <meta name="theme-color" content="#1a1a19">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/uplot@1.6.31/dist/uPlot.min.css">
+  <link rel="stylesheet" href="css/app.css">
+</head>
+<body>
+  <header class="bar">
+    <h1>RM3100</h1>
+    <span id="status" class="pill" data-state="off">Disconnected</span>
+    <div class="spacer"></div>
+    <div class="connect">
+      <button id="btnConnect" class="primary">Connect</button>
+      <div id="connectMenu" class="menu" hidden>
+        <button data-link="ble">Bluetooth</button>
+        <button data-link="serial">USB serial</button>
+        <button data-link="demo">Demo (no hardware)</button>
+      </div>
+    </div>
+  </header>
+
+  <nav class="tabs" role="tablist">
+    <button role="tab" data-tab="live" aria-selected="true">Live</button>
+    <button role="tab" data-tab="logs" aria-selected="false">Logs</button>
+    <button role="tab" data-tab="device" aria-selected="false">Device</button>
+  </nav>
+
+  <main>
+    <!-- LIVE -->
+    <section id="tab-live" class="tab">
+      <div class="tiles">
+        <div class="tile"><span class="lbl"><i class="sw s1"></i>X</span><span id="vx" class="val">—</span></div>
+        <div class="tile"><span class="lbl"><i class="sw s2"></i>Y</span><span id="vy" class="val">—</span></div>
+        <div class="tile"><span class="lbl"><i class="sw s3"></i>Z</span><span id="vz" class="val">—</span></div>
+        <div class="tile"><span class="lbl"><i class="sw s4"></i>|B|</span><span id="vb" class="val">—</span></div>
+      </div>
+      <p class="unit">µT</p>
+
+      <div class="controls">
+        <label>Rate
+          <select id="selRate" disabled>
+            <option value="0">Paused</option>
+            <option value="1">1 Hz</option><option value="2">2 Hz</option><option value="5">5 Hz</option>
+            <option value="10" selected>10 Hz</option><option value="20">20 Hz</option>
+            <option value="25">25 Hz</option><option value="50">50 Hz</option>
+          </select>
+        </label>
+        <label>Window
+          <select id="selWindow">
+            <option value="10">10 s</option><option value="60" selected>60 s</option><option value="300">5 min</option>
+          </select>
+        </label>
+      </div>
+
+      <div class="record">
+        <input id="inpName" type="text" placeholder="Session name (optional)" maxlength="60">
+        <button id="btnRecord" class="rec" disabled>● Record</button>
+      </div>
+      <p id="recInfo" class="muted small" hidden></p>
+
+      <div class="card">
+        <h2>Components</h2>
+        <div id="plotXYZ" class="plot"></div>
+      </div>
+      <div class="card">
+        <h2>Total field |B|</h2>
+        <div id="plotB" class="plot short"></div>
+      </div>
+
+      <p id="linkStats" class="muted small mono">frames 0 · lost 0 · CRC errors 0</p>
+    </section>
+
+    <!-- LOGS -->
+    <section id="tab-logs" class="tab" hidden>
+      <div class="controls">
+        <label class="filebtn">Open CSV…<input id="inpCsv" type="file" accept=".csv,text/csv" hidden></label>
+        <button id="btnRefreshLogs">Refresh</button>
+      </div>
+      <p id="storageInfo" class="muted small"></p>
+      <ul id="sessionList" class="sessions"></ul>
+      <div id="viewer" class="card" hidden>
+        <h2 id="viewerTitle">Session</h2>
+        <p id="viewerStats" class="muted small mono"></p>
+        <div id="plotLogXYZ" class="plot"></div>
+        <div id="plotLogB" class="plot short"></div>
+        <p class="muted small">Drag on a plot to zoom; double-tap to reset.</p>
+      </div>
+    </section>
+
+    <!-- DEVICE -->
+    <section id="tab-device" class="tab" hidden>
+      <div class="card">
+        <h2>Device</h2>
+        <dl id="devInfo" class="kv"><dt>Status</dt><dd>Not connected</dd></dl>
+        <div class="controls">
+          <button id="btnConfig" disabled>Refresh</button>
+          <button id="btnBist" disabled>Run self-test</button>
+          <button id="btnReset" disabled>Reset counters</button>
+        </div>
+      </div>
+      <div class="card">
+        <h2>Event log</h2>
+        <pre id="eventLog" class="log"></pre>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast" hidden></div>
+
+  <script src="https://cdn.jsdelivr.net/npm/uplot@1.6.31/dist/uPlot.iife.min.js"></script>
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>

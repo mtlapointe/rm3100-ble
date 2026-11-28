@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+*.csv
+build/
+.vscode/
+.claude/
+.DS_Store
+Thumbs.db
