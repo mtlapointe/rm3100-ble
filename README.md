@@ -62,6 +62,6 @@ python tools/rm3100.py --selftest
 ## Tests
 
 ```bash
-node --test web/test
+node --test web/test/*.test.mjs
 python tools/rm3100.py --selftest
 ```

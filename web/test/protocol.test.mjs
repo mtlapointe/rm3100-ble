@@ -1,4 +1,4 @@
-// Run: node --test web/test
+// Run: node --test web/test/*.test.mjs
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { crc16, encode, Decoder } from '../js/frame.js';

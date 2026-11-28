@@ -23,7 +23,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - run: node --test web/test
+      - run: node --test web/test/*.test.mjs
       - run: python3 tools/rm3100.py --selftest
 
   deploy:
