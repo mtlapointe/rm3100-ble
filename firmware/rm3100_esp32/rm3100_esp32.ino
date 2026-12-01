@@ -1,4 +1,5 @@
-// rm3100_esp32.ino — PNI RM3100 magnetometer on ESP32, streamed over USB serial + BLE.
+// rm3100_esp32.ino — PNI RM3100 magnetometer on ESP32, streamed over USB serial + BLE,
+// with Temperature and Humidity from an optional SHT31-D on the same I2C bus.
 //
 // Board: "ESP32 Dev Module" (Espressif core 3.x). Library: NimBLE-Arduino 2.x.
 // Protocol: SLIP-style frames (0x7E/0x7D) + CRC-16/CCITT-FALSE, MSS-style packets.
@@ -8,6 +9,12 @@
 //   12 DVDD, 13 AVDD, 10 I2CEN -> 3V3 (3.6 V max — NEVER 5 V)
 //    7 AVSS, 14 DVSS, 4 SA0, 2 SA1 -> GND   (I2C address 0x20)
 //    1 SCL -> GPIO22    3 SDA -> GPIO21     5 DRDY not used (STATUS is polled)
+//
+// Wiring (SHT31-D breakout -> ESP32), optional — the firmware runs without it:
+//   VIN -> 3V3   GND -> GND
+//   SCL -> GPIO22   SDA -> GPIO21   (shared with the RM3100)
+//   ADR floating or to GND = I2C address 0x44. The SHT31-D board carries the bus
+//   pull-ups, so the bus stays at 100 kHz to work with the board removed.
 
 #include <Wire.h>
 #include <Preferences.h>
@@ -15,12 +22,17 @@
 #include "frame.h"
 #include "protocol.h"
 #include "rm3100.h"
+#include "sht31.h"
 
 constexpr int      PIN_SDA   = 21;
 constexpr int      PIN_SCL   = 22;
 constexpr uint32_t I2C_HZ    = 100000;   // 400 kHz was unreliable without external pull-ups
 constexpr uint32_t USB_BAUD  = 115200;
 constexpr uint32_t MEAS_TIMEOUT_MS = 50;  // a 400-cycle XYZ poll takes ~14 ms
+constexpr uint32_t SHT_PERIOD_MS   = 1000;    // Temperature Telemetry rate, fixed (not configurable)
+constexpr uint32_t SHT_PROBE_MS    = 2000;    // re-probe a missing SHT31 this often
+constexpr uint32_t HEATER_MAX_MS   = 60000;   // the heater always switches itself off
+constexpr uint32_t HEATER_OFF_RETRY_MS = 1000; // retry switching it off this often until it does
 
 static const char *NUS_SERVICE = "6E400001-B5A3-F393-E0A9-E50E24DCCA9E";
 static const char *NUS_RX      = "6E400002-B5A3-F393-E0A9-E50E24DCCA9E";
@@ -41,6 +53,16 @@ uint8_t  g_stickyFlags = 0;               // OR-ed into the next telemetry frame
 uint32_t g_periodUs = 0, g_nextTickUs = 0;
 bool     g_measuring = false;
 uint32_t g_measStartMs = 0;
+
+// SHT31 (optional): the magnetometer never waits on it.
+bool     g_shtOk = false;
+uint32_t g_shtSerial = 0, g_shtErrors = 0;
+uint32_t g_shtLastProbeMs = 0;
+bool     g_shtBusy = false;                 // a single-shot conversion is in progress
+uint32_t g_shtStartMs = 0, g_shtNextMs = 0;
+bool     g_heaterOn = false;
+uint32_t g_heaterOnMs = 0;
+uint32_t g_heaterOffTryMs = 0;              // last attempt to switch the heater off
 
 frame::Decoder g_usbDec, g_bleDec;
 
@@ -164,11 +186,116 @@ void emitTelemetry(float x, float y, float z, uint32_t tMs, uint8_t flags) {
   if (!sendPacket(pkt, sizeof(pkt), LINK_ALL)) g_stickyFlags |= proto::FLAG_BLE_DROP;
 }
 
+// Temperature Telemetry (0x81). No frame_count, and no BLE_DROP flag of its own:
+// a failed notification is reported on the next Mag sample frame instead.
+void emitTemperature(float tC, float rhPct, uint32_t tMs, uint8_t flags) {
+  uint8_t pkt[3 + proto::TEMPERATURE_LEN];
+  uint8_t *p = pkt;
+  p = proto::putU8(p, proto::RESPONSE);
+  p = proto::putU8(p, proto::TLM_TEMPERATURE);
+  p = proto::putU8(p, 1);
+  p = proto::putF32(p, tC);
+  p = proto::putF32(p, rhPct);
+  p = proto::putU32(p, tMs);
+  p = proto::putU8(p, flags);
+  if (!sendPacket(pkt, sizeof(pkt), LINK_ALL)) g_stickyFlags |= proto::FLAG_BLE_DROP;
+}
+
 // ---------------------------------------------------------------- rate
 void applyRate(uint8_t hz) {
   g_rate = hz;
   g_periodUs = hz ? 1000000UL / hz : 0;
   g_nextTickUs = micros();
+  // The 1 Hz Temperature cadence is fixed and independent of the Mag rate (PROTOCOL.md §5.2),
+  // so g_shtNextMs is left alone here: a rate change must not move a Temperature packet.
+  // serviceSht() handles the rate 0 pause and the resume.
+}
+
+// ---------------------------------------------------------------- SHT31 temperature
+void serviceMeasurement();                   // defined below: waitShtIdle keeps the Mag poll running
+
+inline uint8_t heaterFlag() { return g_heaterOn ? proto::FLAG_HEATER_ON : 0; }
+
+// The sensor stopped answering: fall back to the periodic re-probe. Its heater went with it.
+void markShtMissing() {
+  g_shtOk = false;
+  g_shtBusy = false;
+  g_shtSerial = 0;
+  g_heaterOn = false;
+  g_shtLastProbeMs = millis();
+}
+
+// Only ever called with the sensor idle (from setup, or from serviceSht when it is not
+// busy), so no conversion is abandoned here. Blocks for ~5 ms.
+void probeSht() {
+  g_shtLastProbeMs = millis();
+  g_shtBusy = false;
+  g_shtOk = sht31::begin();                   // soft reset: heater off, status cleared
+  g_shtSerial = g_shtOk ? sht31::readSerial() : 0;
+  g_heaterOn = false;
+}
+
+// Fixed 1 Hz, non-blocking: one call starts a conversion, a later one collects it at least
+// sht31::CONV_MS afterwards, so the RM3100 keeps the bus in between and its cadence is
+// untouched. A packet goes out every second even when there is nothing to report.
+void serviceSht() {
+  uint32_t now = millis();
+  if (!g_shtOk && !g_shtBusy && now - g_shtLastProbeMs > SHT_PROBE_MS) probeSht();
+
+  if (g_shtBusy) {                            // finish an in-flight conversion even at rate 0
+    if (now - g_shtStartMs < sht31::CONV_MS) return;
+    g_shtBusy = false;
+    float tC, rhPct;
+    if (!sht31::readResult(tC, rhPct)) {      // transfer error or bad SHT31 CRC-8
+      g_shtErrors++;
+      emitTemperature(NAN, NAN, g_shtStartMs, proto::FLAG_I2C_ERROR);
+      if (!sht31::present()) markShtMissing();
+      return;
+    }
+    emitTemperature(tC, rhPct, g_shtStartMs, heaterFlag());
+    return;
+  }
+
+  if (!g_rate) {                              // rate 0 pauses Temperature Telemetry as well
+    g_shtNextMs = now + SHT_PERIOD_MS;        // and leaving it resumes on cadence, no backlog
+    return;
+  }
+  if ((int32_t)(now - g_shtNextMs) < 0) return;
+  g_shtNextMs = now + SHT_PERIOD_MS;
+
+  if (!g_shtOk) {
+    emitTemperature(NAN, NAN, now, proto::FLAG_NO_SENSOR);
+  } else if (!sht31::startMeasurement()) {
+    g_shtErrors++;
+    emitTemperature(NAN, NAN, now, proto::FLAG_I2C_ERROR);
+    if (!sht31::present()) markShtMissing();   // a transient NACK is a read error, not absence
+  } else {
+    g_shtBusy = true;
+    g_shtStartMs = now;
+  }
+}
+
+// The SHT31 NACKs or corrupts its reply to commands sent mid-conversion, so finish any
+// in-flight measurement first (<= 16 ms). Every other SHT31 call goes through here.
+void waitShtIdle() {
+  while (g_shtBusy) { serviceMeasurement(); serviceSht(); }
+}
+
+// The heater switches itself off 60 s after it was turned on, host connected or not.
+// g_heaterOn stays set until the SHT31 accepts the command, so every reading keeps carrying
+// HEATER_ON while the heater may still physically be on, and the attempt is retried.
+void serviceHeater() {
+  if (!g_heaterOn) return;
+  uint32_t now = millis();
+  if (now - g_heaterOnMs < HEATER_MAX_MS) return;
+  if (now - g_heaterOffTryMs < HEATER_OFF_RETRY_MS) return;   // don't hammer the bus
+  g_heaterOffTryMs = now;
+  waitShtIdle();                              // never command the SHT31 mid-conversion
+  if (!sht31::setHeater(false)) {             // still on as far as we know: retry, don't lie
+    g_shtErrors++;
+    return;
+  }
+  g_heaterOn = false;
 }
 
 // ---------------------------------------------------------------- commands
@@ -203,6 +330,10 @@ void handleCommand(const uint8_t *pkt, size_t n, uint8_t link) {
       p = proto::putU32(p, g_i2cErrors);
       p = proto::putU16(p, g_frameCount);
       p = proto::putU32(p, millis());
+      p = proto::putU8(p, g_shtOk ? 1 : 0);           // new in 1.1, appended
+      p = proto::putU32(p, g_shtSerial);
+      p = proto::putU8(p, g_heaterOn ? 1 : 0);
+      p = proto::putU32(p, g_shtErrors);
       respond(cmd, true, pay, sizeof(pay), link);
       break;
     }
@@ -218,8 +349,25 @@ void handleCommand(const uint8_t *pkt, size_t n, uint8_t link) {
       if (pn != 0) { respond(cmd, false, nullptr, 0, link); break; }
       g_i2cErrors = 0;
       g_oorCount = 0;
+      g_shtErrors = 0;
       respond(cmd, true, nullptr, 0, link);
       break;
+    case proto::CMD_SET_HEATER: {
+      bool ok = (pn == 1 && pl[0] <= 1 && g_shtOk);
+      if (ok) {
+        waitShtIdle();                           // never command the SHT31 mid-conversion
+        if (sht31::setHeater(pl[0] != 0)) {
+          g_heaterOn = pl[0] != 0;
+          if (g_heaterOn) g_heaterOnMs = millis();
+        } else {
+          g_shtErrors++;
+          ok = false;
+        }
+      }
+      uint8_t h = g_heaterOn ? 1 : 0;            // always the state now in effect
+      respond(cmd, ok, &h, 1, link);
+      break;
+    }
     default:                                      // unknown or reserved (0x02, 0x03)
       respond(cmd, false, nullptr, 0, link);
       break;
@@ -309,6 +457,7 @@ void setup() {
 
   g_bleRxQ = xQueueCreate(8, sizeof(RxChunk));
   probeSensor();
+  probeSht();
   bleBegin();
   applyRate(r);
 }
@@ -316,4 +465,6 @@ void setup() {
 void loop() {
   serviceInputs();
   serviceMeasurement();
+  serviceSht();
+  serviceHeater();
 }

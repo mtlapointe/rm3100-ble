@@ -40,6 +40,10 @@
         <div class="tile"><span class="lbl"><i class="sw s2"></i>Y</span><span id="vy" class="val">—</span></div>
         <div class="tile"><span class="lbl"><i class="sw s3"></i>Z</span><span id="vz" class="val">—</span></div>
         <div class="tile"><span class="lbl"><i class="sw s4"></i>|B|</span><span id="vb" class="val">—</span></div>
+        <div class="tile">
+          <span class="lbl"><i class="sw s5"></i>Temperature <span id="vtHeat" class="heat" hidden>heater</span></span>
+          <span class="val"><span id="vt">—</span> <span class="u">°C</span></span>
+        </div>
       </div>
       <p class="unit">µT</p>
 
@@ -73,6 +77,10 @@
         <h2>Total field |B|</h2>
         <div id="plotB" class="plot short"></div>
       </div>
+      <div class="card">
+        <h2>Temperature</h2>
+        <div id="plotTemp" class="plot tiny"></div>
+      </div>
 
       <p id="linkStats" class="muted small mono">frames 0 · lost 0 · CRC errors 0</p>
     </section>
@@ -90,7 +98,11 @@
         <p id="viewerStats" class="muted small mono"></p>
         <div id="plotLogXYZ" class="plot"></div>
         <div id="plotLogB" class="plot short"></div>
-        <p class="muted small">Drag on a plot to zoom; double-tap to reset.</p>
+        <div id="logTemp" hidden>
+          <h3 class="sub">Temperature</h3>
+          <div id="plotLogTemp" class="plot tiny"></div>
+        </div>
+        <p class="muted small">Drag on a plot to zoom; double-tap to reset. The charts zoom together.</p>
       </div>
     </section>
 
@@ -103,7 +115,11 @@
           <button id="btnConfig" disabled>Refresh</button>
           <button id="btnBist" disabled>Run self-test</button>
           <button id="btnReset" disabled>Reset counters</button>
+          <button id="btnHeater" disabled>Heater on</button>
         </div>
+        <p id="heaterInfo" class="muted small" hidden></p>
+        <p class="muted small">The heater is a diagnostic: it warms the SHT31 by a degree or two,
+          and the device switches it off after 60 s.</p>
       </div>
       <div class="card">
         <h2>Event log</h2>
