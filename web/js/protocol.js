@@ -9,8 +9,10 @@ export const CMD = {
   RETURN_CONFIG: 0x04,
   RUN_BIST: 0x10,
   RESET_COUNTERS: 0x11,
+  SET_HEATER: 0x12,
 };
 export const TELEMETRY = 0x80;
+export const ENV_TELEMETRY = 0x81;
 export const MAX_RATE_HZ = 50;
 
 export const FLAGS = {
@@ -19,6 +21,7 @@ export const FLAGS = {
   OVERRUN: 1 << 2,
   BLE_DROP: 1 << 3,
   NO_SENSOR: 1 << 4,
+  HEATER_ON: 1 << 5, // 0x81 only (§5.2); never set in a Mag sample
 };
 
 export function flagNames(f) {
@@ -34,13 +37,16 @@ export const setRate = (hz) => command(CMD.SET_TELEMETRY_CADENCE_HZ, [hz]);
 export const returnConfig = () => command(CMD.RETURN_CONFIG);
 export const runBist = () => command(CMD.RUN_BIST);
 export const resetCounters = () => command(CMD.RESET_COUNTERS);
+/** SET_HEATER (§4.5). The heater also switches itself off after 60 s. */
+export const setHeater = (on) => command(CMD.SET_HEATER, [on ? 1 : 0]);
 
 const cmdName = Object.fromEntries(Object.entries(CMD).map(([k, v]) => [v, k]));
 
 /**
  * Parse an unescaped packet (CRC stripped) into a typed message, or null if malformed.
  * Telemetry: { kind:'telemetry', x, y, z, t, fc, flags }
- * Config:    { kind:'config', ...fields }
+ * Env:       { kind:'env', temperature, humidity, t, flags } — 0x81, §5.2
+ * Config:    { kind:'config', ...fields } — fields absent from a short payload are undefined
  * Other:     { kind:'response', cmd, name, ok, payload }
  */
 export function parse(pkt) {
@@ -62,7 +68,20 @@ export function parse(pkt) {
       flags: dv.getUint8(18),
     };
   }
-  if (cmd === CMD.RETURN_CONFIG && ok && pl.length === 26) {
+  if (cmd === ENV_TELEMETRY) {
+    if (pl.length !== 13) return null;
+    return {
+      kind: 'env',
+      temperature: dv.getFloat32(0, true),
+      humidity: dv.getFloat32(4, true),
+      t: dv.getUint32(8, true),
+      flags: dv.getUint8(12),
+    };
+  }
+  if (cmd === CMD.RETURN_CONFIG && ok && pl.length >= 26) {
+    // §4.2 length rule: accept 26 bytes or more and read only the fields present.
+    // A field beyond the payload is absent (undefined), never 0.
+    const has = (end) => pl.length >= end;
     return {
       kind: 'config',
       fw: `${pl[0]}.${pl[1]}.${pl[2]}`,
@@ -75,6 +94,10 @@ export function parse(pkt) {
       i2cErrors: dv.getUint32(16, true),
       frameCount: dv.getUint16(20, true),
       uptimeMs: dv.getUint32(22, true),
+      shtPresent: has(27) ? pl[26] === 1 : undefined,
+      shtSerial: has(31) ? dv.getUint32(27, true) : undefined,
+      heaterOn: has(32) ? pl[31] === 1 : undefined,
+      shtErrors: has(36) ? dv.getUint32(32, true) : undefined,
     };
   }
   return { kind: 'response', cmd, name: cmdName[cmd] ?? `0x${cmd.toString(16)}`, ok, payload: pl.slice() };
