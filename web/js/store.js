@@ -49,7 +49,9 @@ export class Recorder {
     session.id = await tx(['sessions'], 'readwrite', (t) => t.objectStore('sessions').add(session));
     this.active = session;
     this.pending = [];
-    this.rows = new RowBuilder();
+    // `latest` is the reading the app already holds, so the first rows carry it rather than
+    // waiting up to a second for the next one (story 9); rows.js applies the 3 s rule to it.
+    this.rows = new RowBuilder(meta.latest ?? null);
     this.seq = 0;
     this.timer = setInterval(() => this.flush(), 1000);
     return session;

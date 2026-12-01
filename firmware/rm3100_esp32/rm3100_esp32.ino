@@ -32,6 +32,7 @@ constexpr uint32_t MEAS_TIMEOUT_MS = 50;  // a 400-cycle XYZ poll takes ~14 ms
 constexpr uint32_t SHT_PERIOD_MS   = 1000;    // Temperature Telemetry rate, fixed (not configurable)
 constexpr uint32_t SHT_PROBE_MS    = 2000;    // re-probe a missing SHT31 this often
 constexpr uint32_t HEATER_MAX_MS   = 60000;   // the heater always switches itself off
+constexpr uint32_t HEATER_OFF_RETRY_MS = 1000; // retry switching it off this often until it does
 
 static const char *NUS_SERVICE = "6E400001-B5A3-F393-E0A9-E50E24DCCA9E";
 static const char *NUS_RX      = "6E400002-B5A3-F393-E0A9-E50E24DCCA9E";
@@ -61,6 +62,7 @@ bool     g_shtBusy = false;                 // a single-shot conversion is in pr
 uint32_t g_shtStartMs = 0, g_shtNextMs = 0;
 bool     g_heaterOn = false;
 uint32_t g_heaterOnMs = 0;
+uint32_t g_heaterOffTryMs = 0;              // last attempt to switch the heater off
 
 frame::Decoder g_usbDec, g_bleDec;
 
@@ -204,7 +206,9 @@ void applyRate(uint8_t hz) {
   g_rate = hz;
   g_periodUs = hz ? 1000000UL / hz : 0;
   g_nextTickUs = micros();
-  g_shtNextMs = millis();                     // rate 0 pauses Temperature too; resume at once
+  // The 1 Hz Temperature cadence is fixed and independent of the Mag rate (PROTOCOL.md §5.2),
+  // so g_shtNextMs is left alone here: a rate change must not move a Temperature packet.
+  // serviceSht() handles the rate 0 pause and the resume.
 }
 
 // ---------------------------------------------------------------- SHT31 temperature
@@ -252,7 +256,10 @@ void serviceSht() {
     return;
   }
 
-  if (!g_rate) return;                        // rate 0 pauses Temperature Telemetry as well
+  if (!g_rate) {                              // rate 0 pauses Temperature Telemetry as well
+    g_shtNextMs = now + SHT_PERIOD_MS;        // and leaving it resumes on cadence, no backlog
+    return;
+  }
   if ((int32_t)(now - g_shtNextMs) < 0) return;
   g_shtNextMs = now + SHT_PERIOD_MS;
 
@@ -261,7 +268,7 @@ void serviceSht() {
   } else if (!sht31::startMeasurement()) {
     g_shtErrors++;
     emitTemperature(NAN, NAN, now, proto::FLAG_I2C_ERROR);
-    markShtMissing();
+    if (!sht31::present()) markShtMissing();   // a transient NACK is a read error, not absence
   } else {
     g_shtBusy = true;
     g_shtStartMs = now;
@@ -275,11 +282,20 @@ void waitShtIdle() {
 }
 
 // The heater switches itself off 60 s after it was turned on, host connected or not.
+// g_heaterOn stays set until the SHT31 accepts the command, so every reading keeps carrying
+// HEATER_ON while the heater may still physically be on, and the attempt is retried.
 void serviceHeater() {
-  if (!g_heaterOn || millis() - g_heaterOnMs < HEATER_MAX_MS) return;
-  waitShtIdle();
-  if (!sht31::setHeater(false)) g_shtErrors++;
-  g_heaterOn = false;                         // the 60 s are up either way
+  if (!g_heaterOn) return;
+  uint32_t now = millis();
+  if (now - g_heaterOnMs < HEATER_MAX_MS) return;
+  if (now - g_heaterOffTryMs < HEATER_OFF_RETRY_MS) return;   // don't hammer the bus
+  g_heaterOffTryMs = now;
+  waitShtIdle();                              // never command the SHT31 mid-conversion
+  if (!sht31::setHeater(false)) {             // still on as far as we know: retry, don't lie
+    g_shtErrors++;
+    return;
+  }
+  g_heaterOn = false;
 }
 
 // ---------------------------------------------------------------- commands

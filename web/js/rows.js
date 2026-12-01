@@ -50,7 +50,12 @@ export function mergeEnv(latest, hostMs) {
 
 /** Holds the latest reading and turns each Mag sample into a packed row. */
 export class RowBuilder {
-  constructor() { this.latest = null; }
+  /**
+   * `latest` is a reading the caller already holds, as mergeEnv takes it — so a recording
+   * started between two readings uses the one on screen instead of starting blank (story 9).
+   * It is subject to the same 3 s rule as any other, so a reading already stale stays blank.
+   */
+  constructor(latest = null) { this.latest = latest; }
 
   /**
    * Feed a parsed telemetry message with the host time it arrived. A Temperature Telemetry

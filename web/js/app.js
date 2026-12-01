@@ -3,7 +3,7 @@ import { Decoder } from './frame.js';
 import * as P from './protocol.js';
 import { BleLink, SerialLink, DemoLink } from './transport.js';
 import { Recorder, listSessions, loadSession, deleteSession, toCSV, fromCSV, requestPersistence } from './store.js';
-import { STALE_MS, ROW_COLUMNS } from './rows.js';
+import { mergeEnv, ROW_COLUMNS } from './rows.js';
 
 const $ = (id) => document.getElementById(id);
 const uPlot = () => globalThis.uPlot;
@@ -27,7 +27,9 @@ let plots = {};
 /** The most recent Temperature Telemetry message with the host time it arrived. */
 let lastEnv = null;
 let lastEnvFlags = null;
-/** When the heater was last seen to come on, for the countdown; null while it is off. */
+/** The heater's live state, as the device reports it in every reading and config reply. */
+let heaterOn = false;
+/** When *this app* turned the heater on, for the countdown; null when it did not. */
 let heaterStartedAt = null;
 
 // ------------------------------------------------------------------ helpers
@@ -38,6 +40,15 @@ const fmt2 = (v) => (v == null || !Number.isFinite(v) ? '—' : v.toFixed(2));
 /** The heater switches itself off after this long, so the countdown starts here (§4.5). */
 export const HEATER_S = 60;
 
+/**
+ * How a recording says which firmware made it (story 40), in the Logs list and the viewer.
+ * The CSV columns are fixed (story 13), so the version lives on the session rather than in
+ * the file. A recording made before this change, one started before the config reply
+ * arrived, or an imported CSV has none: absent is unknown, not a version it might not
+ * have been (§4.2).
+ */
+export function fwLabel(fw) { return `firmware ${fw || 'unknown'}`; }
+
 /** Seconds left before the device switches the heater off; 0 once it has, or while it is off. */
 export function heaterCountdown(startedAt, nowMs) {
   if (startedAt == null) return 0;
@@ -45,19 +56,34 @@ export function heaterCountdown(startedAt, nowMs) {
 }
 
 /**
+ * What the Device tab says while the heater is on. `startedAt` is when *this app* turned it
+ * on, which is the only time the countdown means anything: the device switches the heater off
+ * 60 s after it was turned on and the protocol carries no remaining time (§4.5), so a heater
+ * already on when we connected could stop at any moment within the next 60 s. Rather than
+ * overstate it by up to a minute, the app says the heater is on and leaves the number out.
+ */
+export function heaterText(startedAt, nowMs) {
+  return startedAt == null
+    ? 'Heater on — the device switches it off by itself'
+    : `Heater on — the device switches it off in ${heaterCountdown(startedAt, nowMs)} s`;
+}
+
+/**
  * The Live tab's Temperature readout, from the most recent Temperature Telemetry message
  * and the host time it arrived — null before the first one.
  *
  * A dash stands for "no value": no reading yet, no SHT31, a failed read, or a reading gone
- * stale by the same 3 s rule the recording rows use, so a dead sensor never leaves an old
- * number on screen. `heater` puts the heater label beside a reading taken with it on.
+ * stale, so a dead sensor never leaves an old number on screen. `heater` puts the heater
+ * label beside a reading taken with it on.
+ *
+ * The rule for which of those counts as a value — the 3 s staleness bound and NaN — is the
+ * recording rows' rule, mergeEnv in rows.js, so the readout and the CSV cells cannot drift.
  */
 export function tempReadout(latest, nowMs) {
-  if (!latest || nowMs - latest.hostMs > STALE_MS) return { text: '—', heater: false };
-  const { temperature, flags } = latest.m;
+  const { temperature, envFlags } = mergeEnv(latest, nowMs);
   return {
     text: Number.isFinite(temperature) ? temperature.toFixed(1) : '—',
-    heater: !!(flags & P.FLAGS.HEATER_ON),
+    heater: !!(envFlags & P.FLAGS.HEATER_ON),
   };
 }
 
@@ -262,6 +288,8 @@ function onPacket(pkt) {
     } else if (m.cmd === P.CMD.SET_HEATER) {
       // The payload is the state now in effect, so a rejection says the heater stayed put.
       const on = m.payload[0] === 1;
+      // Our own command, accepted: this is the one moment the app knows when the 60 s began.
+      if (on && m.ok) heaterStartedAt = Date.now();
       setHeaterSeen(on);
       if (config) { config.heaterOn = on; renderConfig(); }
       if (!m.ok) {
@@ -293,7 +321,7 @@ async function connect(kind) {
     decoder = new Decoder();
     lastFc = null;
     stats.frames = 0; stats.lost = 0;
-    lastEnv = null; lastEnvFlags = null; heaterStartedAt = null;
+    lastEnv = null; lastEnvFlags = null; heaterOn = false; heaterStartedAt = null;
     renderTemp(); renderHeater();
     l.ondata = (bytes) => { for (const p of decoder.push(bytes)) onPacket(p); };
     l.onclose = () => { if (link === l) onDisconnected(); };
@@ -316,6 +344,7 @@ function onDisconnected() {
   setConnectedUI(false);
   // Nothing is reading Temperature any more, and the device will drop the heater by itself.
   lastEnv = null;
+  heaterOn = false;
   heaterStartedAt = null;
   renderTemp();
   renderHeater();
@@ -359,9 +388,10 @@ async function toggleRecord() {
   const btn = $('btnRecord');
   if (!recorder.active) {
     await requestPersistence();
-    // `fw` from the config reply, so the file says which firmware made it.
+    // `fw` from the config reply, so the file says which firmware made it. `latest` is the
+    // reading already on screen, so the recording does not start with blank Temperature.
     const s = await recorder.start({ name: $('inpName').value.trim(), device: link?.name,
-      rate: config?.rate, fw: config?.fw });
+      rate: config?.rate, fw: config?.fw, latest: lastEnv });
     btn.textContent = '■ Stop';
     btn.classList.add('on');
     $('inpName').disabled = true;
@@ -423,7 +453,8 @@ async function share(s) {
   }
 }
 
-function showLog(title, cols) {
+// `fw` is the firmware version the recording was made with, undefined for an imported CSV.
+function showLog(title, cols, fw) {
   const n = cols.host.length;
   const t = new Float64Array(n), x = [], y = [], z = [], b = [];
   let lost = 0, bmin = Infinity, bmax = -Infinity, bsum = 0, bn = 0;
@@ -445,9 +476,9 @@ function showLog(title, cols) {
   $('viewer').hidden = false;
   $('viewerTitle').textContent = title;
   const dur = n ? cols.host[n - 1] - cols.host[0] : 0;
-  $('viewerStats').textContent = n
+  $('viewerStats').textContent = (n
     ? `${n} samples · ${durStr(dur)} · lost ${lost} · |B| mean ${(bsum / bn).toFixed(2)}, min ${bmin.toFixed(2)}, max ${bmax.toFixed(2)} µT`
-    : 'No samples';
+    : 'No samples') + ` · ${fwLabel(fw)}`;
   buildLogPlots();
   $('viewer').scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
@@ -463,7 +494,7 @@ async function renderSessions() {
     const dur = s.endedAt ? s.endedAt - s.startedAt : 0;
     li.innerHTML = `
       <div class="title"></div>
-      <div class="meta">${new Date(s.startedAt).toLocaleString()} · ${durStr(dur)} · ${s.count} samples${s.rate ? ` · ${s.rate} Hz` : ''}${isLive ? ' · <span class="live">recording</span>' : ''}</div>
+      <div class="meta">${new Date(s.startedAt).toLocaleString()} · ${durStr(dur)} · ${s.count} samples${s.rate ? ` · ${s.rate} Hz` : ''} · ${fwLabel(s.fw)}${isLive ? ' · <span class="live">recording</span>' : ''}</div>
       <div class="acts">
         <button data-a="view">View</button>
         <button data-a="share">Share CSV</button>
@@ -474,7 +505,7 @@ async function renderSessions() {
     li.querySelector('.acts').addEventListener('click', async (e) => {
       const a = e.target.dataset?.a;
       if (!a) return;
-      if (a === 'view') showLog(s.name || fileName(s), await loadSession(s.id));
+      if (a === 'view') showLog(s.name || fileName(s), await loadSession(s.id), s.fw);
       if (a === 'share') share(s);
       if (a === 'dl') download(await csvFile(s));
       if (a === 'del' && confirm(`Delete “${s.name || fileName(s)}”? This cannot be undone.`)) {
@@ -512,24 +543,23 @@ function renderConfig() {
 }
 
 /**
- * Remember whether the heater is on. The 60 s countdown is the app's own estimate, started
- * when the heater was first seen on; the device is the authority on when it stops (§4.5),
- * and says so in every reading's HEATER_ON flag.
+ * Remember whether the heater is on, as the device reports it: the device is the authority
+ * on when it stops (§4.5) and says so in every reading's HEATER_ON flag. The countdown is a
+ * separate matter — it is the app's own estimate, so `heaterStartedAt` is set only where this
+ * app turned the heater on and is cleared whenever the device says the heater is off.
  */
 function setHeaterSeen(on) {
-  if (on && heaterStartedAt === null) heaterStartedAt = Date.now();
-  if (!on) heaterStartedAt = null;
+  heaterOn = !!on;
+  if (!heaterOn) heaterStartedAt = null;
   renderHeater();
 }
 
 function renderHeater() {
-  const on = heaterStartedAt !== null;
   const btn = $('btnHeater');
-  btn.textContent = on ? 'Heater off' : 'Heater on';
-  btn.classList.toggle('on', on);
-  const left = heaterCountdown(heaterStartedAt, Date.now());
-  $('heaterInfo').hidden = !on;
-  if (on) $('heaterInfo').textContent = `Heater on — the device switches it off in ${left} s`;
+  btn.textContent = heaterOn ? 'Heater off' : 'Heater on';
+  btn.classList.toggle('on', heaterOn);
+  $('heaterInfo').hidden = !heaterOn;
+  if (heaterOn) $('heaterInfo').textContent = heaterText(heaterStartedAt, Date.now());
 }
 
 // ------------------------------------------------------------------ wiring
@@ -560,7 +590,7 @@ function initUI() {
   $('btnConfig').addEventListener('click', () => send(P.returnConfig()));
   $('btnBist').addEventListener('click', () => send(P.runBist()));
   $('btnReset').addEventListener('click', () => send(P.resetCounters()));
-  $('btnHeater').addEventListener('click', () => send(P.setHeater(heaterStartedAt === null)));
+  $('btnHeater').addEventListener('click', () => send(P.setHeater(!heaterOn)));
   $('btnRefreshLogs').addEventListener('click', renderSessions);
   $('inpCsv').addEventListener('change', async (e) => {
     const f = e.target.files[0];
@@ -590,7 +620,7 @@ function initUI() {
     if (document.hidden) return;
     scheduleDraw(); // keep the time axis scrolling
     renderTemp(); // and the readout honest once the readings stop arriving
-    if (heaterStartedAt !== null) renderHeater(); // the countdown
+    if (heaterOn) renderHeater(); // the countdown, while the app is the one running it
   }, 500);
 }
 

@@ -25,6 +25,17 @@ function csv(stream) {
 /** The temp_C, rh_pct and env_flags cells of each data row. */
 const envCells = (text) => text.trim().split('\r\n').slice(1).map((l) => l.split(',').slice(-3));
 
+/** [(hostMs, message)] in, CSV text out, starting from a reading the app already holds. */
+function csvSeeded(latest, stream) {
+  const rb = new RowBuilder(latest);
+  const rows = [];
+  for (const [hostMs, m] of stream) {
+    const row = rb.push(hostMs, m);
+    if (row) rows.push(row);
+  }
+  return rowsToCSV(rows);
+}
+
 test('a Mag sample taken before the first reading invents nothing', () => {
   assert.deepEqual(envCells(csv([[500, mag(1)]])), [['', '', '']]);
 });
@@ -59,6 +70,18 @@ test('a failed read replaces the last good reading and blanks its cells', () => 
 test('a reading taken with the heater on keeps its values and carries HEATER_ON through', () => {
   const text = csv([[1000, env(31, 40, 1000, FLAGS.HEATER_ON)], [1100, mag(1)]]);
   assert.deepEqual(envCells(text), [['31.00', '40.00', String(FLAGS.HEATER_ON)]]);
+});
+
+test('a recording started with a reading already in hand uses it from the first row', () => {
+  // Readings arrive once a second, so a recording started between two of them would have
+  // blank rows for up to a second although the app is holding a fresh reading (story 9).
+  const text = csvSeeded({ hostMs: 1000, m: env(21.5, 48, 1000) }, [[1100, mag(1)]]);
+  assert.deepEqual(envCells(text), [['21.50', '48.00', '0']]);
+});
+
+test('a reading already too old to use is still blanked by the 3 s rule', () => {
+  const text = csvSeeded({ hostMs: 1000, m: env(21.5, 48, 1000) }, [[4001, mag(1)]]);
+  assert.deepEqual(envCells(text), [['', '', '']], 'seeding does not bypass the staleness rule');
 });
 
 test('the whole CSV matches the Python reference, column for column', () => {

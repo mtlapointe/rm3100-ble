@@ -5,8 +5,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { FLAGS } from '../js/protocol.js';
-import { STALE_MS } from '../js/rows.js';
-import { tempReadout, tempSeries, heaterCountdown, HEATER_S } from '../js/app.js';
+import { STALE_MS, mergeEnv } from '../js/rows.js';
+import { tempReadout, tempSeries, heaterCountdown, heaterText, fwLabel, HEATER_S } from '../js/app.js';
 
 const reading = (temperature, humidity, flags = 0) =>
   ({ hostMs: 10_000, m: { kind: 'env', temperature, humidity, t: 500, flags } });
@@ -35,6 +35,25 @@ test('the heater label sits beside a Temperature taken with the heater on', () =
   assert.equal(tempReadout(reading(23.2, 46.5, FLAGS.HEATER_ON), 20_000).heater, false);
 });
 
+test('the Live readout reads a reading by the same rule the recording rows use', () => {
+  // One implementation, in rows.js: whatever mergeEnv blanks, the readout dashes, and the
+  // heater label follows the env_flags it reports — so the two cannot drift apart.
+  const cases = [null, reading(21.48, 46.5), reading(NaN, NaN, FLAGS.NO_SENSOR),
+    reading(NaN, NaN, FLAGS.I2C_ERROR), reading(23.2, 46.5, FLAGS.HEATER_ON),
+    // The two floats are valid or NaN together (§5.2), so a half-valid reading is no
+    // reading: the row builder blanks it, and the readout must agree.
+    reading(21.5, NaN)];
+  for (const latest of cases) {
+    for (const now of [10_000, 10_000 + STALE_MS, 10_001 + STALE_MS]) {
+      const { temperature, envFlags } = mergeEnv(latest, now);
+      assert.deepEqual(tempReadout(latest, now), {
+        text: Number.isFinite(temperature) ? temperature.toFixed(1) : '—',
+        heater: !!(envFlags & FLAGS.HEATER_ON),
+      }, `${JSON.stringify(latest)} at ${now}`);
+    }
+  }
+});
+
 test('a recording‘s Temperature chart is drawn on the same time axis, with gaps left open', () => {
   const cols = {
     host: Float64Array.from([1000, 2000, 3000, 4000]),
@@ -51,6 +70,16 @@ test('a recording made before Temperature existed charts as an empty series', ()
   assert.deepEqual(temp, [null, null], 'nothing to draw, and nothing invented');
 });
 
+test('a recording says which firmware made it, wherever it is listed or viewed', () => {
+  // Story 40: the version is on the session, so a reader knows which features the file
+  // can hold. The CSV columns are fixed (story 13), so this is the only place it shows.
+  assert.equal(fwLabel('1.1.0'), 'firmware 1.1.0');
+  // A recording made before this change, or started before the config reply arrived, has
+  // none — and an absent version is unknown, never a version it might not have been (§4.2).
+  assert.equal(fwLabel(null), 'firmware unknown');
+  assert.equal(fwLabel(undefined), 'firmware unknown', 'an imported CSV carries no version');
+});
+
 test('the heater countdown runs from 60 s down to 0 and stops there', () => {
   const t0 = 1_700_000_000_000;
   assert.equal(HEATER_S, 60, 'the device switches the heater off after 60 s (§4.5)');
@@ -60,4 +89,14 @@ test('the heater countdown runs from 60 s down to 0 and stops there', () => {
   assert.equal(heaterCountdown(t0, t0 + 60_000), 0);
   assert.equal(heaterCountdown(t0, t0 + 90_000), 0, 'never counts past zero');
   assert.equal(heaterCountdown(null, t0), 0, 'nothing to count while the heater is off');
+});
+
+test('the countdown is only shown for a heater this app turned on', () => {
+  const t0 = 1_700_000_000_000;
+  assert.match(heaterText(t0, t0 + 20_000), /\b40 s\b/, 'counted from when we switched it on');
+  // Connecting to a device that is already heating: HEATER_ON says it is on, and nothing in
+  // the protocol says for how long (§4.5), so no number is shown rather than a wrong one.
+  const unknown = heaterText(null, t0);
+  assert.match(unknown, /on/i, 'the heater is still reported as on');
+  assert.ok(!/\d+ s\b/.test(unknown), `no remaining time is claimed: ${unknown}`);
 });

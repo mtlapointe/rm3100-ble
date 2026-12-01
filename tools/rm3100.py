@@ -182,6 +182,16 @@ def flag_names(f: int) -> str:
     return ",".join(n for bit, n in FLAGS.items() if f & (1 << bit))
 
 
+def temperature_line(e: TemperatureTelemetry) -> str:
+    """The live console line for one 0x81 reading.
+
+    Temperature only: Humidity goes in the CSV and is never shown (story 7). A reading with
+    no values shows a dash rather than a number, with its flags saying why.
+    """
+    shown = f"{e.temperature:6.2f} C" if e.has_values else "     -  C"
+    return f"{e.t_ms:10d}  Temperature {shown}  {flag_names(e.flags)}"
+
+
 # ------------------------------------------------------------------ recording rows
 CSV_COLUMNS = ["host_time_iso", "host_ms", "device_ms", "frame_count", "x_uT", "y_uT", "z_uT",
                "b_uT", "flags", "temp_C", "rh_pct", "env_flags"]
@@ -292,6 +302,15 @@ def selftest() -> None:
     hot = TemperatureTelemetry(31.0, 40.0, 1000, HEATER_ON)
     assert rows([(1000, hot), (1100, mag(1))])[0][-3:] == ["31.00", "40.00", HEATER_ON]
 
+    # The live console line: Temperature only. Humidity is recorded in the CSV but never
+    # shown (story 7), and the project calls it Temperature, not temp.
+    line = temperature_line(TemperatureTelemetry(21.75, 48.5, 1000, 0))
+    assert "21.75" in line and "Temperature" in line, line
+    assert "48.5" not in line and "%RH" not in line and "temp" not in line, line
+    # a reading with no values shows no number, and says why
+    line = temperature_line(TemperatureTelemetry(math.nan, math.nan, 2000, NO_SENSOR))
+    assert "nan" not in line.lower() and "NO_SENSOR" in line, line
+
     # The CSV columns of the web app, with the same names in the same order
     buf = io.StringIO()
     w = csv.writer(buf, lineterminator="\n")
@@ -360,8 +379,7 @@ def main() -> None:
                         out.writerow(rb.row(m, int(now * 1000), iso))
                 elif isinstance(m, TemperatureTelemetry):
                     rb.temperature(m, int(time.time() * 1000))
-                    shown = f"{m.temperature:6.2f} C  {m.humidity:5.1f} %RH" if m.has_values else "     -  C      - %RH"
-                    print(f"{m.t_ms:10d}  temp {shown}  {flag_names(m.flags)}")
+                    print(temperature_line(m))
                 elif isinstance(m, dict):
                     print("config:", m)
                     if a.config:
