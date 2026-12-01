@@ -1,6 +1,6 @@
 # RM3100 BLE magnetometer
 
-A PNI RM3100 3-axis magnetometer on an ESP32, streamed over Bluetooth LE and USB, with a phone web app for live plotting, rate control and logging.
+A PNI RM3100 3-axis magnetometer on an ESP32, streamed over Bluetooth LE and USB, with a phone web app for live plotting, rate control and logging. An optional SHT31-D on the same I2C bus adds Temperature and Humidity as background context for the readings.
 
 ```
 RM3100 ──I2C──> ESP32 ──BLE (Nordic UART)──> Web app (Android Chrome)
@@ -11,7 +11,7 @@ The serial protocol copies the framing of the Umbra Magnetometer Sun Sensor: SLI
 
 | Folder | What's in it |
 | --- | --- |
-| `firmware/rm3100_esp32/` | The Arduino sketch: `.ino`, plus `frame.h`, `protocol.h` and `rm3100.h` |
+| `firmware/rm3100_esp32/` | The Arduino sketch: `.ino`, plus `frame.h`, `protocol.h`, `rm3100.h` and `sht31.h` |
 | `web/` | The web app (no build step), deployed to GitHub Pages |
 | `tools/rm3100.py` | A Python reference reader that logs to CSV, and a codec self-test |
 | `docs/PROTOCOL.md` | The serial interface spec |
@@ -25,10 +25,13 @@ The serial protocol copies the framing of the Umbra Magnetometer Sun Sensor: SLI
 Behavior:
 - **Mode:** single-measurement (POLL) mode at 400 cycles, with a gain of 150 LSB/µT.
 - **Rate:** 1–50 Hz (0 pauses), 10 Hz by default. The rate is saved to flash whenever it's changed.
+- **Temperature:** Temperature and Humidity from the SHT31-D, once a second in their own packet, non-blocking so the Mag sample cadence is unaffected. Rate 0 pauses them too.
+- **No SHT31:** everything else works as before. The firmware re-probes every 2 s, so plugging a sensor in or pulling it out needs no reboot, and the packets carry no values and a sensor-missing flag meanwhile.
+- **Heater:** a diagnostic only. It marks every reading taken while it is on and switches itself off after 60 s, connected or not.
 - **Advertising:** the board shows up as `RM3100-XXXX`. It streams on USB from boot, and on BLE once a client subscribes.
 - **USB output:** binary frames only, so PuTTY will show garbage. Use the web app or `tools/rm3100.py` instead.
 
-The wiring is unchanged from bring-up and is listed at the top of the `.ino`.
+The wiring is listed at the top of the `.ino`: the RM3100 is unchanged from bring-up, and the SHT31-D shares SDA/SCL on GPIO21/22 at 3V3, address 0x44. The SHT31-D board supplies the bus pull-ups, so I2C stays at 100 kHz and the bus still works with the board removed.
 
 ## Web app
 
