@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { crc16, encode, Decoder } from '../js/frame.js';
-import { parse, telemetryPacket, setRate, setHeater, CMD, FLAGS, flagNames } from '../js/protocol.js';
+import { parse, telemetryPacket, envPacket, setRate, setHeater, CMD, FLAGS, flagNames } from '../js/protocol.js';
 
 const enc = new TextEncoder();
 
@@ -150,6 +150,21 @@ test('a SET_HEATER response reports the heater state now in effect', () => {
   const rejected = parse(bytes('7f1200 00'));
   assert.equal(rejected.ok, false);
   assert.deepEqual([...rejected.payload], [0]);
+});
+
+test('envPacket builds the wire bytes of §5.2, NaN values included', () => {
+  // The same packet as the parse test above, built instead of hand-written.
+  assert.deepEqual([...envPacket({ temperature: 24.5, humidity: 41.5, t: 123456 })],
+    [...bytes('7f8101 0000c441 00002642 40e20100 00')]);
+  // A reading with no values: NaN in both floats, never 0 (§5.2).
+  assert.deepEqual([...envPacket({ temperature: NaN, humidity: NaN, t: 1000, flags: FLAGS.NO_SENSOR })],
+    [...bytes('7f8101 0000c07f 0000c07f e8030000 10')]);
+  const m = parse(envPacket({ temperature: 22.125, humidity: 38.75, t: 86400000, flags: FLAGS.HEATER_ON }));
+  assert.equal(m.kind, 'env');
+  assert.equal(m.temperature, 22.125);
+  assert.equal(m.humidity, 38.75);
+  assert.equal(m.t, 86400000);
+  assert.equal(m.flags, FLAGS.HEATER_ON);
 });
 
 test('Temperature Telemetry round-trips framing across arbitrary chunking', () => {

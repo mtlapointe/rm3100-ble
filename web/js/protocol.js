@@ -116,3 +116,18 @@ export function telemetryPacket({ x, y, z, t, fc, flags = 0 }) {
   dv.setUint8(18, flags);
   return pkt;
 }
+
+/**
+ * Build a Temperature Telemetry packet (unescaped, §5.2) — used by tests and the demo source.
+ * A reading with no values passes NaN for both floats; neither is ever sent as 0.
+ */
+export function envPacket({ temperature, humidity, t, flags = 0 }) {
+  const pkt = new Uint8Array(3 + 13);
+  pkt.set([RESPONSE, ENV_TELEMETRY, 1]);
+  const dv = new DataView(pkt.buffer, 3);
+  dv.setFloat32(0, temperature, true);
+  dv.setFloat32(4, humidity, true);
+  dv.setUint32(8, t >>> 0, true);
+  dv.setUint8(12, flags);
+  return pkt;
+}

@@ -1,7 +1,7 @@
 // Links that carry the framed byte stream: BLE (Nordic UART), USB Web Serial, and a demo simulator.
 // Each exposes: connect(), disconnect(), write(Uint8Array), ondata(Uint8Array), onclose(), name.
 import { Decoder, encode } from './frame.js';
-import { CMD, RESPONSE, telemetryPacket, MAX_RATE_HZ } from './protocol.js';
+import { CMD, RESPONSE, FLAGS, telemetryPacket, envPacket, MAX_RATE_HZ } from './protocol.js';
 
 export const NUS_SERVICE = '6e400001-b5a3-f393-e0a9-e50e24dcca9e';
 export const NUS_RX = '6e400002-b5a3-f393-e0a9-e50e24dcca9e';
@@ -88,34 +88,86 @@ export class SerialLink extends Link {
   }
 }
 
+const TAU = Math.PI * 2;
+/** The serial the prototype's board reported, so the Device tab shows a plausible one. */
+const DEMO_SHT_SERIAL = 0x12345678;
+/** How long the heater stays on before the device switches it off itself (§4.5). */
+const HEATER_MS = 60000;
+
+/**
+ * The demo device's Temperature and Humidity, from milliseconds since it connected.
+ * Temperature wanders slowly around a room temperature — two slow sines, so it drifts
+ * without ever jumping — and Humidity is steady, as a room's is over a few minutes.
+ * Deterministic, so the demo looks the same every run and can be tested.
+ */
+export function demoEnv(tMs) {
+  const min = tMs / 60000;
+  return {
+    temperature: 21.5 + 1.6 * Math.sin((TAU * min) / 11) + 0.5 * Math.sin((TAU * min) / 3.7),
+    humidity: 46.5,
+  };
+}
+
+/**
+ * The demo device's magnetic field, from milliseconds since it connected: a horizontal
+ * field rotating once every 25 s with a Goleta-like magnitude. It takes no notice of
+ * demoEnv(), so the demo fakes no Thermal drift — the field never moves with Temperature.
+ */
+export function demoMag(tMs) {
+  const a = tMs / 4000;
+  return { x: 24 * Math.cos(a), y: 24 * Math.sin(a), z: 40 + 0.5 * Math.sin(a * 3) };
+}
+
 /** Simulated device speaking the real protocol — for trying the app without hardware. */
 export class DemoLink extends Link {
   static supported() { return true; }
+
+  /** `now` is the demo's clock, in milliseconds; tests pass one they control. */
+  constructor(now = () => performance.now()) {
+    super();
+    this.now = now;
+  }
 
   async connect() {
     this.name = 'Demo device';
     this.rate = 10;
     this.fc = 0;
-    this.t0 = performance.now();
+    this.heaterOn = false;
+    this.t0 = this.now();
     this.dec = new Decoder();
     this.schedule();
   }
 
+  /** Milliseconds since the demo device "booted", its `millis()`. */
+  elapsed() { return Math.round(this.now() - this.t0); }
+
   schedule() {
     clearInterval(this.timer);
-    if (this.rate) this.timer = setInterval(() => this.tick(), 1000 / this.rate);
+    clearInterval(this.envTimer);
+    if (!this.rate) return; // rate 0 pauses Temperature as well as Mag samples (§4.1)
+    this.timer = setInterval(() => this.tick(), 1000 / this.rate);
+    // Temperature Telemetry runs at its own fixed 1 Hz, whatever the Mag sample rate.
+    this.envTimer = setInterval(() => this.envTick(), 1000);
   }
 
   tick() {
-    const t = performance.now() - this.t0;
-    const a = t / 4000;
+    const t = this.elapsed();
     const n = () => (Math.random() - 0.5) * 0.04;
-    // Slowly rotating horizontal field with Goleta-like magnitude.
-    const pkt = telemetryPacket({
-      x: 24 * Math.cos(a) + n(), y: 24 * Math.sin(a) + n(), z: 40 + 0.5 * Math.sin(a * 3) + n(),
-      t, fc: this.fc++,
-    });
-    this.emit(pkt);
+    const { x, y, z } = demoMag(t);
+    this.emit(telemetryPacket({ x: x + n(), y: y + n(), z: z + n(), t, fc: this.fc++ }));
+  }
+
+  /** Like the firmware: the heater switches itself off 60 s on, and says nothing when it does. */
+  setHeater(on) {
+    clearTimeout(this.heaterTimer);
+    this.heaterOn = on;
+    if (on) this.heaterTimer = setTimeout(() => { this.heaterOn = false; }, HEATER_MS);
+  }
+
+  envTick() {
+    const t = this.elapsed();
+    const { temperature, humidity } = demoEnv(t);
+    this.emit(envPacket({ temperature, humidity, t, flags: this.heaterOn ? FLAGS.HEATER_ON : 0 }));
   }
 
   emit(pkt) {
@@ -136,17 +188,27 @@ export class DemoLink extends Link {
         if (ok) { this.rate = pkt[1]; this.schedule(); }
         this.respond(cmd, ok, [this.rate]);
       } else if (cmd === CMD.RETURN_CONFIG) {
-        const pl = new Uint8Array(26);
+        // A 1.1 device: 36 bytes, with the four SHT31 fields appended (§4.2).
+        const pl = new Uint8Array(36);
         const dv = new DataView(pl.buffer);
-        pl.set([1, 0, 0]);
-        dv.setUint32(3, 20261128, true);
+        pl.set([1, 1, 0]);
+        dv.setUint32(3, 20261130, true);
         pl[7] = 0x22; pl[8] = 0x7f;
         dv.setUint16(9, 400, true);
         dv.setFloat32(11, 150, true);
         pl[15] = this.rate;
         dv.setUint16(20, this.fc & 0xffff, true);
-        dv.setUint32(22, Math.round(performance.now() - this.t0), true);
+        dv.setUint32(22, this.elapsed(), true);
+        pl[26] = 1; // sht_present
+        dv.setUint32(27, DEMO_SHT_SERIAL, true);
+        pl[31] = this.heaterOn ? 1 : 0;
+        dv.setUint32(32, 0, true); // sht_errors: the demo sensor never fails
         this.respond(cmd, true, pl);
+      } else if (cmd === CMD.SET_HEATER) {
+        // The demo always has its SHT31, so only a malformed payload is rejected (§4.5).
+        const ok = pkt.length === 2 && pkt[1] <= 1;
+        if (ok) this.setHeater(pkt[1] === 1);
+        this.respond(cmd, ok, [this.heaterOn ? 1 : 0]);
       } else if (cmd === CMD.RUN_BIST) {
         this.respond(cmd, true, [0x7f]);
       } else if (cmd === CMD.RESET_COUNTERS) {
@@ -159,6 +221,8 @@ export class DemoLink extends Link {
 
   async disconnect() {
     clearInterval(this.timer);
+    clearInterval(this.envTimer);
+    clearTimeout(this.heaterTimer);
     this.onclose();
   }
 }

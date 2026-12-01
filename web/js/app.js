@@ -3,9 +3,10 @@ import { Decoder } from './frame.js';
 import * as P from './protocol.js';
 import { BleLink, SerialLink, DemoLink } from './transport.js';
 import { Recorder, listSessions, loadSession, deleteSession, toCSV, fromCSV, requestPersistence } from './store.js';
+import { STALE_MS, ROW_COLUMNS } from './rows.js';
 
 const $ = (id) => document.getElementById(id);
-const uPlot = window.uPlot;
+const uPlot = () => globalThis.uPlot;
 
 // ------------------------------------------------------------------ state
 let link = null;
@@ -19,12 +20,62 @@ let wakeLock = null;
 
 const LIVE_MAX_S = 300;
 const live = { t: [], x: [], y: [], z: [], b: [] };
+// Temperature arrives once a second, Mag samples up to fifty times, so it keeps its own
+// series rather than being stretched onto the magnetometer's time axis.
+const liveTemp = { t: [], temp: [] };
 let plots = {};
+/** The most recent Temperature Telemetry message with the host time it arrived. */
+let lastEnv = null;
+let lastEnvFlags = null;
+/** When the heater was last seen to come on, for the countdown; null while it is off. */
+let heaterStartedAt = null;
 
 // ------------------------------------------------------------------ helpers
 const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 const nn = (v) => (Number.isFinite(v) ? v : null);
 const fmt2 = (v) => (v == null || !Number.isFinite(v) ? '—' : v.toFixed(2));
+
+/** The heater switches itself off after this long, so the countdown starts here (§4.5). */
+export const HEATER_S = 60;
+
+/** Seconds left before the device switches the heater off; 0 once it has, or while it is off. */
+export function heaterCountdown(startedAt, nowMs) {
+  if (startedAt == null) return 0;
+  return Math.max(0, Math.ceil((startedAt + HEATER_S * 1000 - nowMs) / 1000));
+}
+
+/**
+ * The Live tab's Temperature readout, from the most recent Temperature Telemetry message
+ * and the host time it arrived — null before the first one.
+ *
+ * A dash stands for "no value": no reading yet, no SHT31, a failed read, or a reading gone
+ * stale by the same 3 s rule the recording rows use, so a dead sensor never leaves an old
+ * number on screen. `heater` puts the heater label beside a reading taken with it on.
+ */
+export function tempReadout(latest, nowMs) {
+  if (!latest || nowMs - latest.hostMs > STALE_MS) return { text: '—', heater: false };
+  const { temperature, flags } = latest.m;
+  return {
+    text: Number.isFinite(temperature) ? temperature.toFixed(1) : '—',
+    heater: !!(flags & P.FLAGS.HEATER_ON),
+  };
+}
+
+/**
+ * The Temperature chart's data for a recording: the host times in seconds and the
+ * Temperature of each row, with a blank cell as null so uPlot breaks the line there
+ * instead of drawing through the gap.
+ */
+export function tempSeries(cols) {
+  const n = cols.host.length;
+  const t = new Float64Array(n);
+  const temp = [];
+  for (let i = 0; i < n; i++) {
+    t[i] = cols.host[i] / 1000;
+    temp.push(nn(cols.temp?.[i]));
+  }
+  return [t, temp];
+}
 
 function log(msg) {
   const el = $('eventLog');
@@ -50,12 +101,14 @@ function setStatus(text, state) {
 function setConnectedUI(on) {
   $('btnConnect').textContent = on ? 'Disconnect' : 'Connect';
   $('btnConnect').classList.toggle('primary', !on);
-  for (const id of ['selRate', 'btnConfig', 'btnBist', 'btnReset']) $(id).disabled = !on;
+  // The heater toggle stays live whatever the device reports, so a device without an SHT31
+  // answers for itself with a rejection rather than the button pretending it worked.
+  for (const id of ['selRate', 'btnConfig', 'btnBist', 'btnReset', 'btnHeater']) $(id).disabled = !on;
   $('btnRecord').disabled = !on && !recorder.active;
 }
 
 // ------------------------------------------------------------------ plots
-function plotOpts({ width, height, series, live: isLive, syncKey }) {
+function plotOpts({ width, height, series, live: isLive, syncKey, unit = 'µT', digits = 3 }) {
   const axis = { stroke: css('--muted'), grid: { stroke: css('--grid'), width: 1 }, ticks: { stroke: css('--axis'), width: 1 } };
   return {
     width, height,
@@ -65,39 +118,46 @@ function plotOpts({ width, height, series, live: isLive, syncKey }) {
         ? { time: true, range: () => { const now = Date.now() / 1000; const w = +$('selWindow').value; return [now - w, now]; } }
         : { time: true },
     },
-    axes: [{ ...axis }, { ...axis, label: 'µT', labelSize: 18, size: 52 }],
+    axes: [{ ...axis }, { ...axis, label: unit, labelSize: 18, size: 52 }],
     series: [{}, ...series.map(([label, color]) => ({
       label, stroke: css(color), width: 2, points: { show: false }, spanGaps: false,
-      value: (u, v) => (v == null ? '—' : v.toFixed(3)),
+      value: (u, v) => (v == null ? '—' : v.toFixed(digits)),
     }))],
     legend: { live: true },
   };
 }
 
-function makePlot(el, series, height, isLive, syncKey) {
+function makePlot(el, series, height, isLive, syncKey, unit, digits) {
   el.innerHTML = '';
   const w = Math.max(200, el.clientWidth);
   const empty = [[], ...series.map(() => [])];
-  const u = new uPlot(plotOpts({ width: w, height, series, live: isLive, syncKey }), empty, el);
+  const u = new (uPlot())(plotOpts({ width: w, height, series, live: isLive, syncKey, unit, digits }), empty, el);
   new ResizeObserver(() => u.setSize({ width: Math.max(200, el.clientWidth), height })).observe(el);
   return u;
 }
 
 const XYZ = [['X', '--s1'], ['Y', '--s2'], ['Z', '--s3']];
 const B = [['|B|', '--s4']];
+const TEMP = [['Temperature', '--s5']];
 
 function buildLivePlots() {
   plots.xyz = makePlot($('plotXYZ'), XYZ, 220, true);
   plots.b = makePlot($('plotB'), B, 150, true);
+  // Its own plot, so Temperature gets its own scale and a change of a tenth of a degree
+  // stays visible; the live x range comes from the same window select as the others.
+  plots.temp = makePlot($('plotTemp'), TEMP, 130, true, undefined, '°C', 2);
 }
 
 let logData = null;
 function buildLogPlots() {
+  // One sync key, so dragging to zoom or pan on any of the three moves all of them.
   plots.logXyz = makePlot($('plotLogXYZ'), XYZ, 240, false, 'log');
   plots.logB = makePlot($('plotLogB'), B, 160, false, 'log');
+  plots.logTemp = makePlot($('plotLogTemp'), TEMP, 130, false, 'log', '°C', 2);
   if (logData) {
     plots.logXyz.setData([logData.t, logData.x, logData.y, logData.z]);
     plots.logB.setData([logData.t, logData.b]);
+    plots.logTemp.setData([logData.tempT, logData.temp]);
   }
 }
 
@@ -114,10 +174,13 @@ function scheduleDraw() {
   setTimeout(() => {
     drawPending = false;
     if (document.hidden || $('tab-live').hidden) return;
-    const i0 = lowerBound(live.t, Date.now() / 1000 - +$('selWindow').value - 1);
+    const from = Date.now() / 1000 - +$('selWindow').value - 1;
+    const i0 = lowerBound(live.t, from);
     const t = live.t.slice(i0);
     plots.xyz.setData([t, live.x.slice(i0), live.y.slice(i0), live.z.slice(i0)]);
     plots.b.setData([t, live.b.slice(i0)]);
+    const e0 = lowerBound(liveTemp.t, from);
+    plots.temp.setData([liveTemp.t.slice(e0), liveTemp.temp.slice(e0)]);
   }, 100);
 }
 
@@ -134,6 +197,23 @@ function pushLive(tS, m) {
   scheduleDraw();
 }
 
+/** One Temperature reading onto the live chart. A reading with no value leaves a gap. */
+function pushEnv(tS, m) {
+  liveTemp.t.push(tS);
+  liveTemp.temp.push(nn(m.temperature));
+  if (liveTemp.t.length > 400 && liveTemp.t[200] < tS - LIVE_MAX_S) {
+    liveTemp.t.splice(0, 200); liveTemp.temp.splice(0, 200);
+  }
+  scheduleDraw();
+}
+
+/** The Temperature tile, and the heater label beside it. Humidity is never shown. */
+function renderTemp() {
+  const { text, heater } = tempReadout(lastEnv, Date.now());
+  $('vt').textContent = text;
+  $('vtHeat').hidden = !heater;
+}
+
 // ------------------------------------------------------------------ link handling
 let lastFlagLog = 0;
 function onPacket(pkt) {
@@ -148,11 +228,27 @@ function onPacket(pkt) {
     pushLive(now / 1000, m);
     recorder.add(now, m);
     updateStats();
+  } else if (m.kind === 'env') {
+    const now = Date.now();
+    lastEnv = { hostMs: now, m };
+    // Every recording row carries the latest Temperature, so the recorder sees these too.
+    recorder.add(now, m);
+    pushEnv(now / 1000, m);
+    renderTemp();
+    // HEATER_ON in the readings is the live state: the device may have switched it off itself.
+    setHeaterSeen(!!(m.flags & P.FLAGS.HEATER_ON));
+    if (m.flags !== lastEnvFlags) {
+      const names = P.flagNames(m.flags);
+      if (names.length) log(`Temperature flags: ${names.join(', ')}`);
+      lastEnvFlags = m.flags;
+    }
   } else if (m.kind === 'config') {
     config = m;
     $('selRate').value = String(m.rate);
+    if (m.heaterOn !== undefined) setHeaterSeen(m.heaterOn);
     renderConfig();
-    log(`config: fw ${m.fw}, REVID 0x${m.revid.toString(16)}, rate ${m.rate} Hz`);
+    log(`config: fw ${m.fw}, REVID 0x${m.revid.toString(16)}, rate ${m.rate} Hz`
+      + (m.shtPresent === undefined ? '' : `, SHT31 ${m.shtPresent ? 'present' : 'missing'}`));
   } else {
     log(`${m.name}: ${m.ok ? 'accepted' : 'REJECTED'}${m.payload.length ? ` [${[...m.payload].join(' ')}]` : ''}`);
     if (m.cmd === P.CMD.SET_TELEMETRY_CADENCE_HZ && m.payload.length) {
@@ -163,6 +259,16 @@ function onPacket(pkt) {
       const b = m.payload[0] ?? 0;
       toast(`Self-test: X ${b & 0x10 ? 'ok' : 'FAIL'} · Y ${b & 0x20 ? 'ok' : 'FAIL'} · Z ${b & 0x40 ? 'ok' : 'FAIL'}`);
       if (config) { config.bist = b; renderConfig(); }
+    } else if (m.cmd === P.CMD.SET_HEATER) {
+      // The payload is the state now in effect, so a rejection says the heater stayed put.
+      const on = m.payload[0] === 1;
+      setHeaterSeen(on);
+      if (config) { config.heaterOn = on; renderConfig(); }
+      if (!m.ok) {
+        toast(config?.shtPresent === false
+          ? 'Heater failed: no SHT31 fitted'
+          : 'Heater command rejected by device');
+      }
     } else if (m.cmd === P.CMD.RESET_COUNTERS) {
       toast('Counters reset');
       send(P.returnConfig());
@@ -187,6 +293,8 @@ async function connect(kind) {
     decoder = new Decoder();
     lastFc = null;
     stats.frames = 0; stats.lost = 0;
+    lastEnv = null; lastEnvFlags = null; heaterStartedAt = null;
+    renderTemp(); renderHeater();
     l.ondata = (bytes) => { for (const p of decoder.push(bytes)) onPacket(p); };
     l.onclose = () => { if (link === l) onDisconnected(); };
     await l.connect();
@@ -206,6 +314,11 @@ function onDisconnected() {
   link = null;
   setStatus('Disconnected', 'off');
   setConnectedUI(false);
+  // Nothing is reading Temperature any more, and the device will drop the heater by itself.
+  lastEnv = null;
+  heaterStartedAt = null;
+  renderTemp();
+  renderHeater();
   log('disconnected');
   if (recorder.active) toast('Link lost — still recording; reconnect to continue');
   releaseWakeLock();
@@ -223,15 +336,17 @@ async function acquireWakeLock() {
   try { wakeLock = await navigator.wakeLock?.request('screen'); } catch { /* not allowed */ }
 }
 function releaseWakeLock() { wakeLock?.release?.(); wakeLock = null; }
-document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible') {
-    if (link) acquireWakeLock(); // the browser drops the lock whenever the page is hidden
-    scheduleDraw();
-  } else {
-    recorder.flush();
-  }
-});
-window.addEventListener('pagehide', () => recorder.flush());
+function watchVisibility() {
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') {
+      if (link) acquireWakeLock(); // the browser drops the lock whenever the page is hidden
+      scheduleDraw();
+    } else {
+      recorder.flush();
+    }
+  });
+  window.addEventListener('pagehide', () => recorder.flush());
+}
 
 // ------------------------------------------------------------------ recording
 function durStr(ms) {
@@ -244,7 +359,9 @@ async function toggleRecord() {
   const btn = $('btnRecord');
   if (!recorder.active) {
     await requestPersistence();
-    const s = await recorder.start({ name: $('inpName').value.trim(), device: link?.name, rate: config?.rate });
+    // `fw` from the config reply, so the file says which firmware made it.
+    const s = await recorder.start({ name: $('inpName').value.trim(), device: link?.name,
+      rate: config?.rate, fw: config?.fw });
     btn.textContent = '■ Stop';
     btn.classList.add('on');
     $('inpName').disabled = true;
@@ -252,7 +369,8 @@ async function toggleRecord() {
     recTimer = setInterval(() => {
       const a = recorder.active;
       if (!a) return;
-      const n = a.count + recorder.pending.length / 7;
+      // The rows not yet flushed, counted at the width the store packs them in.
+      const n = a.count + recorder.pending.length / ROW_COLUMNS;
       $('recInfo').textContent = `Recording${a.name ? ` “${a.name}”` : ''} · ${durStr(Date.now() - a.startedAt)} · ${n} samples${link ? '' : ' · link lost'}`;
     }, 500);
     log(`recording started (session ${s.id})`);
@@ -320,7 +438,10 @@ function showLog(title, cols) {
       if (gap < 60000) lost += gap; // ignore device reboots (frame_count reset)
     }
   }
-  logData = { t, x, y, z, b };
+  const [tempT, temp] = tempSeries(cols);
+  logData = { t, x, y, z, b, tempT, temp };
+  // A recording made before Temperature existed has nothing to draw, so the chart stays away.
+  $('logTemp').hidden = !temp.some((v) => v !== null);
   $('viewer').hidden = false;
   $('viewerTitle').textContent = title;
   const dur = n ? cols.host[n - 1] - cols.host[0] : 0;
@@ -371,6 +492,8 @@ async function renderSessions() {
 function renderConfig() {
   const c = config;
   const ok = (bit) => (c.bist & bit ? 'ok' : 'FAIL');
+  // A 1.0 device leaves the SHT31 fields out of its reply. Absent is not "no SHT31"
+  // and an absent serial is not serial 0 (§4.2), so say nothing was reported.
   const rows = [
     ['Link', link?.name ?? '—'],
     ['Firmware', `${c.fw} (${c.fwDate})`],
@@ -378,14 +501,40 @@ function renderConfig() {
     ['Self-test', `X ${ok(0x10)} · Y ${ok(0x20)} · Z ${ok(0x40)}`],
     ['Cycle count', `${c.cycleCount} (gain ${c.gain} LSB/µT)`],
     ['Rate', c.rate ? `${c.rate} Hz` : 'paused'],
-    ['I2C errors', c.i2cErrors],
+    ['I2C errors (RM3100)', c.i2cErrors],
+    ['SHT31', c.shtPresent === undefined ? 'not reported' : (c.shtPresent ? 'present' : 'missing')],
+    ['SHT31 serial', c.shtSerial === undefined ? 'not reported'
+      : (c.shtPresent ? `0x${c.shtSerial.toString(16).toUpperCase().padStart(8, '0')}` : '—')],
+    ['SHT31 errors', c.shtErrors === undefined ? 'not reported' : c.shtErrors],
     ['Uptime', durStr(c.uptimeMs)],
   ];
   $('devInfo').innerHTML = rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('');
 }
 
+/**
+ * Remember whether the heater is on. The 60 s countdown is the app's own estimate, started
+ * when the heater was first seen on; the device is the authority on when it stops (§4.5),
+ * and says so in every reading's HEATER_ON flag.
+ */
+function setHeaterSeen(on) {
+  if (on && heaterStartedAt === null) heaterStartedAt = Date.now();
+  if (!on) heaterStartedAt = null;
+  renderHeater();
+}
+
+function renderHeater() {
+  const on = heaterStartedAt !== null;
+  const btn = $('btnHeater');
+  btn.textContent = on ? 'Heater off' : 'Heater on';
+  btn.classList.toggle('on', on);
+  const left = heaterCountdown(heaterStartedAt, Date.now());
+  $('heaterInfo').hidden = !on;
+  if (on) $('heaterInfo').textContent = `Heater on — the device switches it off in ${left} s`;
+}
+
 // ------------------------------------------------------------------ wiring
 function initUI() {
+  watchVisibility();
   const menu = $('connectMenu');
   menu.querySelector('[data-link="ble"]').disabled = !BleLink.supported();
   menu.querySelector('[data-link="serial"]').disabled = !SerialLink.supported();
@@ -411,6 +560,7 @@ function initUI() {
   $('btnConfig').addEventListener('click', () => send(P.returnConfig()));
   $('btnBist').addEventListener('click', () => send(P.runBist()));
   $('btnReset').addEventListener('click', () => send(P.resetCounters()));
+  $('btnHeater').addEventListener('click', () => send(P.setHeater(heaterStartedAt === null)));
   $('btnRefreshLogs').addEventListener('click', renderSessions);
   $('inpCsv').addEventListener('change', async (e) => {
     const f = e.target.files[0];
@@ -436,13 +586,21 @@ function initUI() {
   });
 
   if (!BleLink.supported()) log('Web Bluetooth not available in this browser — use Chrome on Android or desktop.');
-  setInterval(() => { if (!document.hidden) scheduleDraw(); }, 500); // keep the time axis scrolling
+  setInterval(() => {
+    if (document.hidden) return;
+    scheduleDraw(); // keep the time axis scrolling
+    renderTemp(); // and the readout honest once the readings stop arriving
+    if (heaterStartedAt !== null) renderHeater(); // the countdown
+  }, 500);
 }
 
-initUI();
-buildLivePlots();
-setConnectedUI(false);
+// Guarded so the pure parts above can be imported and tested outside a browser.
+if (typeof document !== 'undefined') {
+  initUI();
+  buildLivePlots();
+  setConnectedUI(false);
 
-if ('serviceWorker' in navigator && location.protocol === 'https:') {
-  navigator.serviceWorker.register('sw.js').catch(() => {});
+  if ('serviceWorker' in navigator && location.protocol === 'https:') {
+    navigator.serviceWorker.register('sw.js').catch(() => {});
+  }
 }
